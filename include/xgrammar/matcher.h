@@ -116,6 +116,21 @@ class GrammarMatcher {
   bool FillNextTokenBitmask(DLTensor* next_token_bitmask, int index = 0, bool debug_print = false);
 
   /*!
+   * \brief Get the sorted ascending rejected token ids from the immediately preceding
+   * FillNextTokenBitmask call if at most 64 tokens were rejected.
+   * \return Sorted ascending rejected token ids (size <= 64, empty if all tokens are accepted),
+   * or std::nullopt if more than 64 tokens were rejected or no FillNextTokenBitmask call has
+   * occurred since the last state mutation (AcceptToken / AcceptString / Rollback / Reset).
+   */
+  std::optional<std::vector<int32_t>> GetLastRejectedTokenIds() const;
+
+  /*!
+   * \brief Internal zero-copy view of the last rejected token ids for FFI bindings.
+   * Returns {cache_id, ptr}, where ptr == nullptr when unavailable (> 64 rejected or no fill).
+   */
+  std::pair<int64_t, const std::vector<int32_t>*> _GetLastRejectedTokenIdsView() const;
+
+  /*!
    * \brief Traverse a draft token tree and fill the token bitmask for each node.
    *
    * This function performs a DFS traversal of the speculative decoding tree and fills

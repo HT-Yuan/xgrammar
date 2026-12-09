@@ -363,6 +363,37 @@ class GrammarMatcher(XGRObject):
         """
         return self._handle.fill_next_token_bitmask(bitmask, index, debug_print)
 
+    _last_rejected_cache_id: int = -1
+    _last_rejected_cache_list: Optional[List[int]] = None
+
+    def get_last_rejected_token_ids(self) -> Optional[List[int]]:
+        """Get the sorted ascending rejected token ids from the immediately preceding
+        :meth:`fill_next_token_bitmask` call if at most 64 tokens were rejected.
+
+        Returns
+        -------
+        rejected_token_ids : Optional[List[int]]
+            Sorted ascending list of rejected token ids (length 0..64; ``[]`` when all tokens are
+            accepted), or ``None`` if more than 64 tokens were rejected or no
+            :meth:`fill_next_token_bitmask` call has occurred since the last state mutation
+            (``accept_token`` / ``accept_string`` / ``rollback`` / ``reset``).
+        """
+        res = self._handle.get_last_rejected_token_ids(self._last_rejected_cache_id)
+        if res is None:
+            return None
+        if res == 0:
+            return []
+        if isinstance(res, int):
+            assert self._last_rejected_cache_list is not None
+            return self._last_rejected_cache_list.copy()
+        cache_id = int(res[0])
+        ids = memoryview(res[1]).cast("i").tolist()
+        if cache_id > 0:
+            self._last_rejected_cache_id = cache_id
+            self._last_rejected_cache_list = ids
+            return ids.copy()
+        return ids
+
     def traverse_draft_tree(
         self,
         retrieve_next_token: torch.Tensor,

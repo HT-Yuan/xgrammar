@@ -723,6 +723,27 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           }
       )
       .def(
+          "get_last_rejected_token_ids",
+          [](const GrammarMatcherObj* o, int64_t known_cache_id) -> ffi::Any {
+            auto [cache_id, ids_ptr] = o->value._GetLastRejectedTokenIdsView();
+            if (ids_ptr == nullptr) {
+              return ffi::Any();
+            }
+            if (ids_ptr->empty()) {
+              return ffi::Any(int64_t{0});
+            }
+            if (cache_id > 0 && cache_id == known_cache_id) {
+              return ffi::Any(cache_id);
+            }
+            ffi::Array<ffi::Any> result;
+            result.push_back(cache_id);
+            result.push_back(ffi::Bytes(
+                reinterpret_cast<const char*>(ids_ptr->data()), ids_ptr->size() * sizeof(int32_t)
+            ));
+            return ffi::Any(result);
+          }
+      )
+      .def(
           "traverse_draft_tree",
           [](GrammarMatcherObj* o,
              ffi::AnyView retrieve_next_token,

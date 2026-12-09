@@ -10,9 +10,12 @@
 #include <xgrammar/matcher.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <string>
@@ -516,6 +519,10 @@ class GrammarMatcher::Impl : public EarleyParser {
 
   bool FillNextTokenBitmask(DLTensor* next_token_bitmask, int index, bool debug_print = false);
 
+  std::optional<std::vector<int32_t>> GetLastRejectedTokenIds() const;
+
+  std::pair<int64_t, const std::vector<int32_t>*> GetLastRejectedTokenIdsView() const;
+
   std::optional<float> GetTemperature() const;
 
   std::string FindJumpForwardString();
@@ -540,6 +547,11 @@ class GrammarMatcher::Impl : public EarleyParser {
     temporary_input_bytes_.clear();
     accepted_bytes_.clear();
     row_byte_end_.assign(1, 0);
+    last_fill_kind_ = LastFillKind::kNone;
+    last_fill_slot_ = -1;
+    for (auto& entry : bitmask_cache_) {
+      entry.valid = false;
+    }
     EarleyParser::Reset();
   }
 
@@ -761,29 +773,190 @@ class GrammarMatcher::Impl : public EarleyParser {
   DynamicBitset tmp_accepted_bitset_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
+
+  struct CachedStateKey {
+    int32_t rule_id;
+    int32_t sequence_id;
+    int32_t element_id;
+    int32_t sub_element_id;
+    int32_t repeat_count;
+    int32_t partial_codepoint;
+    // Set to state.rule_start_pos when the state's AdaptiveTokenMask has uncertain_indices or
+    // repeat_* fast paths, or when a stop token may complete the state's own rule; -2 otherwise.
+    int32_t pinned_start_pos;
+
+    bool operator==(const CachedStateKey& other) const {
+      return rule_id == other.rule_id && sequence_id == other.sequence_id &&
+             element_id == other.element_id && sub_element_id == other.sub_element_id &&
+             repeat_count == other.repeat_count && partial_codepoint == other.partial_codepoint &&
+             pinned_start_pos == other.pinned_start_pos;
+    }
+  };
+
+  struct StopCheckKey {
+    int32_t rule_id;
+    int32_t sequence_id;
+    int32_t element_id;
+    int32_t sub_element_id;
+    int32_t repeat_count;
+    int32_t partial_codepoint;
+
+    bool operator==(const StopCheckKey& other) const {
+      return rule_id == other.rule_id && sequence_id == other.sequence_id &&
+             element_id == other.element_id && sub_element_id == other.sub_element_id &&
+             repeat_count == other.repeat_count && partial_codepoint == other.partial_codepoint;
+    }
+  };
+
+  struct StopCheckKeyHash {
+    size_t operator()(const StopCheckKey& k) const {
+      return HashCombine(
+          k.rule_id,
+          k.sequence_id,
+          k.element_id,
+          k.sub_element_id,
+          k.repeat_count,
+          k.partial_codepoint
+      );
+    }
+  };
+
+  struct BitmaskCacheEntry {
+    std::vector<CachedStateKey> keys;
+    int32_t max_pinned_start_pos = -2;
+    bool can_reach_end = false;
+    bool is_all_true = false;
+    bool has_sparse_rejected = false;
+    int64_t rejected_cache_id = 0;
+    std::vector<int32_t> bitmask;
+    std::vector<int32_t> rejected_token_ids;
+    bool valid = false;
+  };
+
+  enum class LastFillKind : uint8_t {
+    kNone = 0,
+    kCacheSlot = 1,
+    kUncached = 2,
+  };
+
+  static constexpr int kBitmaskCacheSlots = 4;
+  static constexpr int kSparseRejectedLimit = 64;
+
+  static bool ExtractSparseRejectedIds(
+      const int32_t* bitmask_data_ptr, int vocab_size, int limit, std::vector<int32_t>* out
+  ) {
+    out->clear();
+    if (vocab_size <= 0) {
+      return true;
+    }
+    const uint32_t* blocks = reinterpret_cast<const uint32_t*>(bitmask_data_ptr);
+    const int full_blocks = vocab_size / 32;
+    const int rem_bits = vocab_size % 32;
+    int count = 0;
+
+    for (int b = 0; b < full_blocks; ++b) {
+      uint32_t inv = ~blocks[b];
+      if (inv == 0) {
+        continue;
+      }
+      int base = b * 32;
+      while (inv != 0) {
+        if (count >= limit) {
+          out->clear();
+          return false;
+        }
+#ifdef __GNUC__
+        int bit = __builtin_ctz(inv);
+#else
+        int bit = 0;
+        while (((inv >> bit) & 1u) == 0) {
+          ++bit;
+        }
+#endif
+        out->push_back(base + bit);
+        ++count;
+        inv &= inv - 1;
+      }
+    }
+
+    if (rem_bits > 0) {
+      uint32_t valid_mask = (uint32_t{1} << rem_bits) - 1;
+      uint32_t inv = (~blocks[full_blocks]) & valid_mask;
+      int base = full_blocks * 32;
+      while (inv != 0) {
+        if (count >= limit) {
+          out->clear();
+          return false;
+        }
+#ifdef __GNUC__
+        int bit = __builtin_ctz(inv);
+#else
+        int bit = 0;
+        while (((inv >> bit) & 1u) == 0) {
+          ++bit;
+        }
+#endif
+        out->push_back(base + bit);
+        ++count;
+        inv &= inv - 1;
+      }
+    }
+
+    return true;
+  }
+
+  bool StopTokenMayCompleteFromState(const ParserState& state);
+
+  bool RecordUncachedFillAndReturnNeedApply(int32_t* bitmask_data_ptr) {
+    last_fill_kind_ = LastFillKind::kUncached;
+    last_fill_slot_ = -1;
+    last_uncached_has_sparse_ = ExtractSparseRejectedIds(
+        bitmask_data_ptr,
+        tokenizer_info_.GetVocabSize(),
+        kSparseRejectedLimit,
+        &last_uncached_rejected_ids_
+    );
+    const bool is_all_true = last_uncached_has_sparse_ && last_uncached_rejected_ids_.empty();
+    return !is_all_true;
+  }
+
+  std::array<BitmaskCacheEntry, kBitmaskCacheSlots> bitmask_cache_;
+  int bitmask_cache_cursor_ = 0;
+  int64_t next_rejected_cache_id_ = 1;
+  std::vector<CachedStateKey> tmp_state_keys_;
+  std::unordered_map<StopCheckKey, bool, StopCheckKeyHash> stop_token_complete_cache_;
+
+  LastFillKind last_fill_kind_ = LastFillKind::kNone;
+  int last_fill_slot_ = -1;
+  bool last_uncached_has_sparse_ = false;
+  std::vector<int32_t> last_uncached_rejected_ids_;
 };
 
 class BatchGrammarMatcher::Impl {
  public:
   Impl(std::variant<std::string, int32_t> max_threads) {
+    const int32_t hw_threads =
+        std::max<int32_t>(1, static_cast<int32_t>(std::thread::hardware_concurrency()));
     if (std::holds_alternative<int32_t>(max_threads)) {
       int32_t num_threads = std::get<int32_t>(max_threads);
       XGRAMMAR_CHECK(num_threads >= 1)
           << "The num_threads should be at least 1, but got " << num_threads;
       if (num_threads > 1) {
-        if (num_threads > static_cast<int32_t>(std::thread::hardware_concurrency())) {
+        if (num_threads > hw_threads) {
           XGRAMMAR_LOG(WARNING) << "The num_threads " << num_threads << " is larger than the "
-                                << "number of hardware threads. Using "
-                                << static_cast<int32_t>(std::thread::hardware_concurrency())
+                                << "number of hardware threads. Using " << hw_threads
                                 << " instead.";
         }
-        max_threads_ =
-            std::min(num_threads, static_cast<int32_t>(std::thread::hardware_concurrency()));
+        max_threads_ = std::min(num_threads, hw_threads);
       }
     } else {
       std::string str = std::get<std::string>(max_threads);
       XGRAMMAR_CHECK(str == "auto");
-      max_threads_ = std::thread::hardware_concurrency() / 2;
+      max_threads_ = std::max<int32_t>(1, hw_threads / 2);
+    }
+    if (max_threads_ > 1) {
+      // Calling thread runs chunk 0; background workers run chunks 1..max_threads_-1.
+      thread_pool_.emplace(static_cast<size_t>(max_threads_ - 1));
     }
   }
 
@@ -1259,6 +1432,8 @@ std::optional<float> GrammarMatcher::Impl::GetTemperature() const {
 
 // TODO(yixin): Polish verbose logging
 bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
+  last_fill_kind_ = LastFillKind::kNone;
+  last_fill_slot_ = -1;
   if (IsStopTokenAccepted()) {
     XGRAMMAR_LOG(WARNING) << "The matcher has terminated after accepting the stop token, but is "
                           << "trying to accept new token with id " << token_id << ".";
@@ -1608,6 +1783,8 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
 }
 
 bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug_print) {
+  last_fill_kind_ = LastFillKind::kNone;
+  last_fill_slot_ = -1;
   if (IsStopTokenAccepted()) {
     XGRAMMAR_LOG(WARNING) << "The matcher has terminated after accepting the stop token, but is "
                           << "trying to accept new string \"" << EscapeString(input_str) << "\".";
@@ -1736,6 +1913,102 @@ bool GrammarMatcher::Impl::IsTokenBitmaskAllTrue(int32_t* bitmask_data_ptr) {
   return next_token_bitset.All();
 }
 
+bool GrammarMatcher::Impl::StopTokenMayCompleteFromState(const ParserState& state) {
+  if (stop_token_ids_.empty()) {
+    return false;
+  }
+  const StopCheckKey key{
+      state.rule_id,
+      state.sequence_id,
+      state.element_id,
+      state.sub_element_id,
+      state.repeat_count,
+      state.partial_codepoint,
+  };
+  auto it = stop_token_complete_cache_.find(key);
+  if (it != stop_token_complete_cache_.end()) {
+    return it->second;
+  }
+
+  const auto& decoded_vocab = tokenizer_info_.GetDecodedVocab();
+  const ParserState standalone(
+      state.rule_id,
+      state.sequence_id,
+      state.element_id,
+      ParserState::kNoPrevInputPos,
+      -1,
+      state.sub_element_id,
+      state.repeat_count,
+      state.partial_codepoint,
+      -1,
+      -1
+  );
+  bool may_complete = false;
+  for (int stop_id : stop_token_ids_) {
+    if (stop_id < 0 || stop_id >= static_cast<int>(decoded_vocab.size())) {
+      continue;
+    }
+    PushStatesToCheck(std::vector<ParserState>{standalone}, /*completed=*/false);
+    if (AdvanceAtomicToken(stop_id)) {
+      if (is_completed_.back()) {
+        may_complete = true;
+      }
+      PopLastStates(1);
+    }
+    if (!may_complete) {
+      const auto& token = decoded_vocab[stop_id];
+      int num_advanced = 0;
+      for (size_t j = 0; j < token.size(); ++j) {
+        if (!Advance(static_cast<uint8_t>(token[j]))) {
+          break;
+        }
+        ++num_advanced;
+        if (is_completed_.back()) {
+          may_complete = true;
+          break;
+        }
+      }
+      if (!may_complete && num_advanced < static_cast<int>(token.size()) &&
+          FindMidTokenExcludeEdgeRow(num_advanced, stop_id) > 0) {
+        may_complete = true;
+      }
+      PopLastStates(num_advanced + 1);
+    } else {
+      PopLastStates(1);
+    }
+    if (may_complete) {
+      break;
+    }
+  }
+  stop_token_complete_cache_.emplace(key, may_complete);
+  return may_complete;
+}
+
+std::pair<int64_t, const std::vector<int32_t>*> GrammarMatcher::Impl::GetLastRejectedTokenIdsView()
+    const {
+  if (last_fill_kind_ == LastFillKind::kCacheSlot) {
+    if (last_fill_slot_ >= 0 && last_fill_slot_ < kBitmaskCacheSlots) {
+      const auto& slot = bitmask_cache_[last_fill_slot_];
+      if (slot.valid && slot.has_sparse_rejected) {
+        return {slot.rejected_cache_id, &slot.rejected_token_ids};
+      }
+    }
+    return {-1, nullptr};
+  }
+  if (last_fill_kind_ == LastFillKind::kUncached && last_uncached_has_sparse_) {
+    return {last_uncached_rejected_ids_.empty() ? 0 : -1, &last_uncached_rejected_ids_};
+  }
+  return {-1, nullptr};
+}
+
+std::optional<std::vector<int32_t>> GrammarMatcher::Impl::GetLastRejectedTokenIds() const {
+  auto [_, ptr] = GetLastRejectedTokenIdsView();
+  if (ptr == nullptr) {
+    return std::nullopt;
+  }
+  return *ptr;
+}
+
 bool GrammarMatcher::Impl::FillNextTokenBitmask(
     DLTensor* next_token_bitmask, int index, bool debug_print
 ) {
@@ -1745,6 +2018,76 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
   int32_t* bitmask_data_ptr =
       CheckAndGetBitmaskPtr(*next_token_bitmask, tokenizer_info_.GetVocabSize(), index);
   current_token_index_ = static_cast<int32_t>(token_length_history.size());
+  if (!has_budget_rules_ && !has_char_budget_rules_ && !debug_print) {
+    const int32_t last_row_idx = scanable_state_history_.size() - 1;
+    const int32_t num_states = scanable_state_history_[last_row_idx].size();
+    const bool can_reach_end = IsCompleted();
+    const bool stop_allowed_as_signal = !terminate_without_stop_token_ && can_reach_end;
+
+    tmp_state_keys_.clear();
+    tmp_state_keys_.reserve(static_cast<size_t>(num_states));
+    int32_t max_pinned = -2;
+    for (int32_t i = 0; i < num_states; ++i) {
+      // Index by row/offset on each iteration because StopTokenMayCompleteFromState may push/pop
+      // temporary rows and reallocate scanable_state_history_'s underlying storage.
+      const ParserState s = scanable_state_history_[last_row_idx][i];
+      const auto& mask = compiled_grammar_->GetAdaptiveTokenMask(s);
+      bool needs_parent = !mask.uncertain_indices.empty() ||
+                          !mask.repeat_interior_bitsets.empty() ||
+                          !mask.repeat_exit_tokens.empty();
+      if (!needs_parent && s.rule_start_pos != ParserState::kNoPrevInputPos &&
+          !stop_allowed_as_signal && StopTokenMayCompleteFromState(s)) {
+        needs_parent = true;
+      }
+      const int32_t pinned = needs_parent ? s.rule_start_pos : -2;
+      if (pinned > max_pinned) {
+        max_pinned = pinned;
+      }
+      tmp_state_keys_.push_back({
+          s.rule_id,
+          s.sequence_id,
+          s.element_id,
+          s.sub_element_id,
+          s.repeat_count,
+          s.partial_codepoint,
+          pinned,
+      });
+    }
+
+    for (int slot_idx = 0; slot_idx < kBitmaskCacheSlots; ++slot_idx) {
+      const auto& entry = bitmask_cache_[slot_idx];
+      if (entry.valid && entry.can_reach_end == can_reach_end && entry.keys == tmp_state_keys_) {
+        std::memcpy(bitmask_data_ptr, entry.bitmask.data(), entry.bitmask.size() * sizeof(int32_t));
+        last_fill_kind_ = LastFillKind::kCacheSlot;
+        last_fill_slot_ = slot_idx;
+        return !entry.is_all_true;
+      }
+    }
+
+    FillBitmaskForStates(bitmask_data_ptr, index, /*skip_expired=*/false, false);
+    const int slot_idx = bitmask_cache_cursor_;
+    bitmask_cache_cursor_ = (bitmask_cache_cursor_ + 1) % kBitmaskCacheSlots;
+    auto& slot = bitmask_cache_[slot_idx];
+    slot.keys = tmp_state_keys_;
+    slot.max_pinned_start_pos = max_pinned;
+    slot.can_reach_end = can_reach_end;
+    const int32_t bitmask_size = GetBitmaskSize(tokenizer_info_.GetVocabSize());
+    slot.bitmask.assign(bitmask_data_ptr, bitmask_data_ptr + bitmask_size);
+    slot.has_sparse_rejected = ExtractSparseRejectedIds(
+        bitmask_data_ptr,
+        tokenizer_info_.GetVocabSize(),
+        kSparseRejectedLimit,
+        &slot.rejected_token_ids
+    );
+    slot.is_all_true = slot.has_sparse_rejected && slot.rejected_token_ids.empty();
+    slot.rejected_cache_id =
+        (slot.has_sparse_rejected && !slot.rejected_token_ids.empty()) ? next_rejected_cache_id_++
+                                                                       : 0;
+    slot.valid = true;
+    last_fill_kind_ = LastFillKind::kCacheSlot;
+    last_fill_slot_ = slot_idx;
+    return !slot.is_all_true;
+  }
   if (has_budget_rules_) {
     const auto& row = scanable_state_history_[scanable_state_history_.size() - 1];
     bool any_expired = false;
@@ -1773,7 +2116,7 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
       if (applied && (trial.IsCompleted() || trial.BitmaskHasAnyToken(bitmask_data_ptr))) {
         budget_enforce_pending_ = true;
         budget_force_close_pending_ = true;
-        return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+        return RecordUncachedFillAndReturnNeedApply(bitmask_data_ptr);
       }
     }
     if (any_expired && (any_alive || IsCompleted())) {
@@ -1782,7 +2125,7 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
       if (BitmaskHasAnyToken(bitmask_data_ptr) || IsCompleted()) {
         budget_enforce_pending_ = true;
         budget_force_close_pending_ = false;
-        return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+        return RecordUncachedFillAndReturnNeedApply(bitmask_data_ptr);
       }
     }
     // No enforcement at this position: either no budget has expired, or the expired
@@ -1792,7 +2135,7 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
     budget_force_close_pending_ = false;
   }
   FillBitmaskForStates(bitmask_data_ptr, index, /*skip_expired=*/false, debug_print);
-  return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+  return RecordUncachedFillAndReturnNeedApply(bitmask_data_ptr);
 }
 
 void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
@@ -2406,6 +2749,14 @@ void GrammarMatcher::Impl::Rollback(int num_tokens) {
   temporary_input_start_row_ = -1;
   temporary_input_bytes_.clear();
   budget_body_match_cache_.clear();
+  last_fill_kind_ = LastFillKind::kNone;
+  last_fill_slot_ = -1;
+  const int32_t current_history_size = static_cast<int32_t>(scanable_state_history_.size());
+  for (auto& entry : bitmask_cache_) {
+    if (entry.valid && entry.max_pinned_start_pos >= current_history_size) {
+      entry.valid = false;
+    }
+  }
 }
 
 std::vector<std::pair<std::string, std::string>> GrammarMatcher::Impl::GetCaptures(bool deduplicate
@@ -2773,33 +3124,50 @@ void BatchGrammarMatcher::Impl::BatchFillNextTokenBitmask(
   XGRAMMAR_CHECK(!indices.has_value() || indices->size() == matchers->size())
       << "The size of indices (" << (indices.has_value() ? indices->size() : 0)
       << ") should be the same as the size of matchers (" << matchers->size() << ").";
-  // Initialize the thread pool if needed. It should be initialized each time,
-  // because ThreadPool cannot be reused after Join().
-  if (max_threads_ > 1) {
-    thread_pool_.emplace(max_threads_);
+  const int32_t num_matchers = static_cast<int32_t>(matchers->size());
+  if (num_matchers == 0) {
+    return;
   }
-  if (!thread_pool_.has_value()) {
-    for (int i = 0; i < static_cast<int32_t>(matchers->size()); i++) {
-      auto& matcher = (*matchers)[i];
-      int index = indices.has_value() ? (*indices)[i] : i;
-      XGRAMMAR_CHECK(index >= 0 && index < next_token_bitmask->shape[0])
-          << "The index " << index << " is out of range [0, " << next_token_bitmask->shape[0]
-          << ") for batch_id " << i << ".";
-      matcher->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
+  for (int32_t i = 0; i < num_matchers; ++i) {
+    int32_t index = indices.has_value() ? (*indices)[i] : i;
+    XGRAMMAR_CHECK(index >= 0 && index < next_token_bitmask->shape[0])
+        << "The index " << index << " is out of range [0, " << next_token_bitmask->shape[0]
+        << ") for batch_id " << i << ".";
+  }
+  if (!thread_pool_.has_value() || num_matchers == 1) {
+    for (int32_t i = 0; i < num_matchers; ++i) {
+      int32_t index = indices.has_value() ? (*indices)[i] : i;
+      (*matchers)[i]->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
     }
-  } else {
-    auto fill_next_token_mask = [&](int32_t batch_id) {
-      auto& matcher = (*matchers)[batch_id];
-      int index = indices.has_value() ? (*indices)[batch_id] : batch_id;
-      XGRAMMAR_CHECK(index >= 0 && index < next_token_bitmask->shape[0])
-          << "The index " << index << " is out of range [0, " << next_token_bitmask->shape[0]
-          << ") for batch_id " << batch_id << ".";
-      matcher->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
-    };
-    for (int i = 0; i < static_cast<int32_t>(matchers->size()); i++) {
-      thread_pool_->Execute([fill_next_token_mask, i]() { fill_next_token_mask(i); });
+    return;
+  }
+  const int32_t num_workers = std::min(max_threads_, num_matchers);
+  auto run_chunk = [&](int32_t worker_id) {
+    const int32_t begin = (num_matchers * worker_id) / num_workers;
+    const int32_t end = (num_matchers * (worker_id + 1)) / num_workers;
+    for (int32_t i = begin; i < end; ++i) {
+      int32_t index = indices.has_value() ? (*indices)[i] : i;
+      (*matchers)[i]->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
     }
-    thread_pool_->Join();
+  };
+  for (int32_t w = 1; w < num_workers; ++w) {
+    thread_pool_->Execute([&run_chunk, w]() { run_chunk(w); });
+  }
+  std::exception_ptr main_exc = nullptr;
+  try {
+    run_chunk(0);
+  } catch (...) {
+    main_exc = std::current_exception();
+  }
+  try {
+    thread_pool_->Wait();
+  } catch (...) {
+    if (!main_exc) {
+      main_exc = std::current_exception();
+    }
+  }
+  if (main_exc) {
+    std::rethrow_exception(main_exc);
   }
 }
 
@@ -2871,6 +3239,15 @@ bool GrammarMatcher::FillNextTokenBitmask(
     DLTensor* next_token_bitmask, int index, bool debug_print
 ) {
   return pimpl_->FillNextTokenBitmask(next_token_bitmask, index, debug_print);
+}
+
+std::optional<std::vector<int32_t>> GrammarMatcher::GetLastRejectedTokenIds() const {
+  return pimpl_->GetLastRejectedTokenIds();
+}
+
+std::pair<int64_t, const std::vector<int32_t>*> GrammarMatcher::_GetLastRejectedTokenIdsView()
+    const {
+  return pimpl_->GetLastRejectedTokenIdsView();
 }
 
 bool GrammarMatcher::TraverseDraftTree(
